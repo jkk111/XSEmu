@@ -1201,6 +1201,51 @@ mod bindless {
     }
 
     #[test]
+    fn an_oversized_resource_heap_is_gpu_readable_to_its_last_descriptor() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE_READBACK;
+        let Some(d) = crate::xs::entry::tests::private_device() else { return };
+        let count = crate::xs::heaps::HEAP_DESCRIPTORS + 1;
+        let (heap, start) = heap(&d, 0, count, 1);
+        let bytes = u64::from(count) * 32;
+        let offsets = [0, 0xfffc, 0x10000, bytes - 4];
+        let b = bindless(&d);
+        assert!(start + bytes <= 1 << 32);
+        assert_eq!(b.resolve(start), UNRESOLVED);
+        for (i, offset) in offsets.iter().copied().enumerate() {
+            let entry = b.gpu_entry(start + offset);
+            assert_ne!(entry.srv, NONE);
+            assert_eq!(u64::from(entry.offset), offset & !0xffff);
+            // SAFETY: a full aligned dword inside the live descriptor heap.
+            unsafe { ((start + offset) as *mut u32).write(i as u32 + 11) };
+        }
+        // SAFETY: our live title device.
+        let device = unsafe { downcast::<Device>(d.as_raw()) }.unwrap();
+        let (chunk, _) = device.inner.chunks.open(&device.inner.gpu.device, &b, start, bytes).unwrap();
+        drop(heap);
+        assert_ne!(b.gpu_entry(start).srv, NONE, "another user of these pages still holds the mapping");
+        let src = chunk.address_buffer().unwrap();
+        let back = resources::committed(&d, D3D12_HEAP_TYPE_READBACK, &resources::buffer(16), 0x400);
+        let dst = host_resource(&back);
+        resources::run(&d, resources::DIRECT, |list| {
+            // SAFETY: the live title list being recorded.
+            let rec = unsafe { crate::xs::list::recorder(list.as_raw()) }.unwrap();
+            rec.record(|l| {
+                for (i, offset) in offsets.iter().copied().enumerate() {
+                    // SAFETY: four bytes in each buffer, both live through completion.
+                    unsafe { l.CopyBufferRegion(&dst, i as u64 * 4, src, offset, 4) };
+                }
+            })
+            .unwrap();
+        });
+        // SAFETY: four aligned dwords in a readback buffer after queue completion.
+        assert_eq!(unsafe { std::slice::from_raw_parts(resources::map(&back).cast::<u32>(), 4) }, [11, 12, 13, 14]);
+        drop(chunk);
+        for offset in offsets {
+            assert_eq!(b.gpu_entry(start + offset).srv, NONE);
+        }
+    }
+
+    #[test]
     fn buffers_with_memory_of_their_own_are_in_the_directory_while_they_live() {
         let Some(d) = title_device() else { return };
         let b = bindless(&d);

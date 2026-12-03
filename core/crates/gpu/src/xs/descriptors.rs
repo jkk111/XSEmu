@@ -21,7 +21,7 @@ use super::abi::Iface;
 use super::com::{Class, Com, ComPtr, Unknown};
 use super::device::{DESCRIPTOR_SIZES, Device};
 use super::heaps::Bindless;
-use super::resource::Resource;
+use super::resource::{Chunk, Resource};
 
 pub const RTV: u32 = 2;
 pub const DSV: u32 = 3;
@@ -231,7 +231,9 @@ pub struct DescriptorHeap {
 /// mirror was last made from. Titles write descriptors inline, so the mirror follows the memory:
 /// the region is watched for writes, and [`HeapMemory::sync`] re-mirrors the slots that changed.
 pub struct HeapMemory {
-    region: Region,
+    /// An oversized resource table is read by address. Release its GPU mapping before its pages.
+    _addressed: Option<Arc<Chunk>>,
+    region: Arc<Region>,
     /// The descriptors' bytes (the region is rounded up to 64 KiB).
     bytes: usize,
     stride: usize,
@@ -286,11 +288,11 @@ impl DescriptorHeap {
         let bytes = stride * desc.NumDescriptors as usize;
         let len = bytes.next_multiple_of(0x10000);
         let shader_visible = desc.Flags.0 & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE.0 != 0;
-        let mirrored = shader_visible && matches!(desc.Type.0, CBV_SRV_UAV | SAMPLER | UNBOUNDED_SAMPLER);
+        let needs_views = shader_visible && matches!(desc.Type.0, CBV_SRV_UAV | SAMPLER | UNBOUNDED_SAMPLER);
         // The console names a shader-visible table by a 32-bit user SGPR, so those heaps sit below
         // 4 GiB, where that address is the whole address.
         let mut region = if shader_visible {
-            Region::reserve_below(u32::MAX.into(), len, Owner::TitleGraphics, mirrored).map_err(|e| {
+            Region::reserve_below(u32::MAX.into(), len, Owner::TitleGraphics, needs_views).map_err(|e| {
                 eprintln!("xsemu-core: d3d12_xs: no room below 4 GiB for a shader-visible descriptor heap of {len:#x} bytes: {e}");
                 std::io::Error::from(std::io::ErrorKind::OutOfMemory)
             })?
@@ -298,11 +300,25 @@ impl DescriptorHeap {
             Region::reserve(None, len, Owner::TitleGraphics)?
         };
         region.commit(0, len, Protect::ReadWrite)?;
+        let region = Arc::new(region);
         let sampler = desc.Type.0 != CBV_SRV_UAV;
-        if mirrored && device.inner.bindless.add_heap(region.base(), desc.NumDescriptors, stride as u32, sampler).is_none() {
-            return Err(std::io::Error::from(std::io::ErrorKind::OutOfMemory));
-        }
+        let bindless = &device.inner.bindless;
+        let mirrored = needs_views && bindless.add_heap(region.base(), desc.NumDescriptors, stride as u32, sampler).is_some();
+        let addressed = if needs_views && !mirrored {
+            if sampler {
+                return Err(std::io::ErrorKind::OutOfMemory.into());
+            }
+            // An unresolved resource table uses its original console bytes through the GPU
+            // address directory. Share the allocation so inline descriptor writes are visible.
+            Some(device.inner.chunks.descriptor_memory(&device.inner.gpu.device, bindless, &region).map_err(|e| {
+                eprintln!("xsemu-core: d3d12_xs: cannot map {len:#x} bytes of descriptor memory: {e}");
+                std::io::Error::from(std::io::ErrorKind::OutOfMemory)
+            })?)
+        } else {
+            None
+        };
         let memory = Arc::new(HeapMemory {
+            _addressed: addressed,
             region,
             bytes,
             stride,

@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
@@ -46,7 +46,7 @@ pub struct Chunk {
     pub heap: ID3D12Heap,
     pub size: u64,
     /// A buffer over the whole heap, for translated shaders that reach it by address.
-    _raw: Option<ID3D12Resource>,
+    raw: Option<ID3D12Resource>,
     bound: Mutex<Option<Bound>>,
     /// A section's raw views, and how many placed resources hold each of its title pages. An
     /// allocation's whole heap is in the directory at its base (`bound`); a section's views can map
@@ -55,6 +55,8 @@ pub struct Chunk {
     views: Option<Views>,
     held: Mutex<HashMap<u64, u32>>,
     bindless: Arc<Bindless>,
+    /// A descriptor heap owns its pages. A resource placed on the same chunk can outlive it.
+    descriptor_pages: OnceLock<Arc<Region>>,
 }
 
 impl Drop for Chunk {
@@ -69,6 +71,12 @@ impl Drop for Chunk {
 }
 
 impl Chunk {
+    /// The raw buffer for an allocation mapped as a whole in the GPU address directory.
+    pub fn address_buffer(&self) -> Option<&ID3D12Resource> {
+        self.bound.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?;
+        self.raw.as_ref()
+    }
+
     /// Puts the title pages of `[address, address + len)` in the directory, pointing at the
     /// section's bytes from `offset` (the section offset of `address`) on, for as long as the
     /// returned [`Held`] lives. Pages already held keep their entries: the same title page is the
@@ -147,6 +155,22 @@ enum Source {
 pub struct Chunks(Mutex<HashMap<Source, Weak<Chunk>>>);
 
 impl Chunks {
+    /// Put a descriptor heap's entire allocation in the directory and retain its pages for
+    /// as long as any resource still uses the mapping.
+    pub fn descriptor_memory(
+        &self,
+        device: &ID3D12Device,
+        bindless: &Arc<Bindless>,
+        region: &Arc<Region>,
+    ) -> windows::core::Result<Arc<Chunk>> {
+        let (chunk, _) = self.open(device, bindless, region.base(), region.len() as u64)?;
+        if chunk.address_buffer().is_none() {
+            return Err(windows::core::Error::new(windows::core::HRESULT(super::com::E_OUTOFMEMORY), "descriptor pages have no raw view"));
+        }
+        chunk.descriptor_pages.get_or_init(|| region.clone());
+        Ok(chunk)
+    }
+
     /// The chunk holding all of `[address, address + len)` as one run of its heap, and the heap
     /// offset of `address`: the section the range is mapped from, in order, when it is; else the
     /// allocation holding `address`.
@@ -212,11 +236,12 @@ impl Chunks {
             return Ok(Chunk {
                 heap,
                 size,
-                _raw: Some(raw),
+                raw: Some(raw),
                 bound: Mutex::new(None),
                 views: Some(views),
                 held: Mutex::new(HashMap::new()),
                 bindless: bindless.clone(),
+                descriptor_pages: OnceLock::new(),
             });
         };
         let raw = whole_chunk(device, &heap, size)
@@ -231,11 +256,12 @@ impl Chunks {
         Ok(Chunk {
             heap,
             size,
-            _raw: raw,
+            raw,
             bound: Mutex::new(bound),
             views: None,
             held: Mutex::new(HashMap::new()),
             bindless: bindless.clone(),
+            descriptor_pages: OnceLock::new(),
         })
     }
 }
