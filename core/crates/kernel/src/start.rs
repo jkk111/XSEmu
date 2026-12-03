@@ -28,7 +28,7 @@ use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Memory::{
     GetProcessHeap, HEAP_ZERO_MEMORY, HeapAlloc, HeapFree, PAGE_EXECUTE_READWRITE, PAGE_PROTECTION_FLAGS, PAGE_READWRITE, VirtualProtect,
 };
-use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId, TLS_OUT_OF_INDEXES, TlsAlloc};
+use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId, TLS_OUT_OF_INDEXES, TlsAlloc, TlsFree};
 use windows::core::{s, w};
 use xsemu_loader::{ArrayLoad, Loaded, Tls};
 use xsemu_telemetry::{Charge, Domain, Owner, charge};
@@ -75,15 +75,21 @@ pub const TITLE_SLOTS: u32 = 64;
 /// The Core's dynamic TLS slot that holds each thread's title array, once taken.
 static SLOT: Mutex<Option<u32>> = Mutex::new(None);
 
-/// The slot holding the title's array: one of the 64 the TEB holds inline, so a single `mov` reads it.
-fn slot() -> std::io::Result<u32> {
+/// Reserves the process-wide inline slot for each thread's title array. Call before loading host
+/// drivers, which can consume all 64 inline slots. Later calls return the same slot.
+pub fn reserve_tls_slot() -> std::io::Result<u32> {
     let mut slot = SLOT.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(s) = *slot {
         return Ok(s);
     }
     // SAFETY: takes a dynamic TLS slot for the life of the process.
     let s = unsafe { TlsAlloc() };
-    if s == TLS_OUT_OF_INDEXES || s >= tls_loads::INLINE_SLOTS {
+    if s == TLS_OUT_OF_INDEXES {
+        return Err(std::io::Error::other("no Windows TLS slot available for the title's array"));
+    }
+    if s >= tls_loads::INLINE_SLOTS {
+        // SAFETY: this call allocated the slot and has not published it.
+        unsafe { TlsFree(s)? };
         return Err(std::io::Error::other(format!("no inline TLS slot for the title's array (got {s:#x})")));
     }
     *slot = Some(s);
@@ -146,7 +152,7 @@ fn threads() -> std::sync::MutexGuard<'static, Vec<Arc<ThreadTls>>> {
 /// keeps its template for the threads to come, and gives every thread already prepared its block.
 pub fn assign_tls(images: &[Image]) -> std::io::Result<()> {
     hook();
-    let slot = slot()?;
+    let slot = reserve_tls_slot()?;
     // The loader lock comes before the lists, always: a thread starting takes them under it.
     let _loader = LoaderLock.enter();
     LIVE.store(true, Ordering::Release);
@@ -279,7 +285,7 @@ impl ThreadTls {
 /// slot. Preparing a thread twice changes nothing.
 pub fn prepare_thread() -> std::io::Result<()> {
     hook();
-    let slot = slot()?;
+    let slot = reserve_tls_slot()?;
     let _loader = LoaderLock.enter();
     let blocks = blocks();
     let mut threads = threads();
@@ -564,7 +570,7 @@ mod tests {
         unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len()) };
         let loads = xsemu_loader::array_loads(&code, 0);
         assert_eq!(loads, [ArrayLoad { rva: 0, reg: 0 }]);
-        let slot = slot().unwrap();
+        let slot = reserve_tls_slot().unwrap();
         point_loads(at, &loads, slot).unwrap();
         // SAFETY: the patched function: no arguments, the slot's value in rax.
         let f: extern "system" fn() -> u64 = unsafe { std::mem::transmute(at as usize) };
