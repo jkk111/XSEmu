@@ -32,9 +32,8 @@ fn headers(exe: &Path) -> Result<Pe, String> {
     }
 }
 
-/// Reserves the title's image range and says where on stderr. `None` for a folder without a
-/// package, where `run` runs the harness instead; an error when the package is there but its
-/// executable can't be read or placed, which fails the run.
+/// Reserves the title's image range and inline TLS slot before loading the GPU driver.
+/// A folder without a package returns `None` so `run` can start the harness.
 pub fn reserve_early(game: &Path) -> Result<Option<Reserved>, String> {
     let package = match Package::open(game) {
         Ok(p) => p,
@@ -46,6 +45,7 @@ pub fn reserve_early(game: &Path) -> Result<Option<Reserved>, String> {
     };
     let pe = headers(&package.exe).map_err(|e| format!("{}: {e}", package.exe.display()))?;
     let r = reserve(&pe).map_err(|e| format!("{}: {e}", package.exe.display()))?;
+    xsemu_kernel::start::reserve_tls_slot().map_err(|e| format!("{}: {e}", package.exe.display()))?;
     let place = if r.at_preferred_base { "its preferred base" } else { "a new base: the preferred one is taken" };
     eprintln!("xsemu-core: title image reserved at 0x{:x} (0x{:x} bytes), {place}", r.base(), r.len());
     Ok(Some(r))
@@ -204,7 +204,19 @@ mod tests {
 
     #[test]
     fn a_title_runs_its_entry_point_on_a_main_thread_with_its_tls() {
+        use windows::Win32::System::Threading::{TLS_OUT_OF_INDEXES, TlsAlloc};
         use xsemu_loader::testpe::{Builder, TLS_CALLBACK_CALLS, TLS_CALLBACK_SAW};
+        // The title and the simulated driver's TLS allocations belong to a fresh process.
+        const CHILD: &str = "XSEMU_TITLE_TLS_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "title::tests::a_title_runs_its_entry_point_on_a_main_thread_with_its_tls"])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "title startup with a full inline TLS table: {status}");
+            return;
+        }
         let dir = std::env::temp_dir().join(format!("xsemu-run-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut exe = Builder::sample().callback_reads_tls().build();
@@ -215,6 +227,14 @@ mod tests {
         std::fs::write(dir.join("MicrosoftGame.config"), r#"<Executable Name="Game.exe"/>"#).unwrap();
 
         let reserved = super::reserve_early(&dir).unwrap().unwrap();
+        loop {
+            // SAFETY: simulate a host driver taking the remaining inline slots until process exit.
+            let slot = unsafe { TlsAlloc() };
+            assert_ne!(slot, TLS_OUT_OF_INDEXES);
+            if slot >= xsemu_kernel::tls_loads::INLINE_SLOTS {
+                break;
+            }
+        }
         let cwd = std::env::current_dir().unwrap();
         // Named relative to the current folder, which the start changes to the package's.
         std::env::set_current_dir(std::env::temp_dir()).unwrap();
